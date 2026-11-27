@@ -1,0 +1,80 @@
+Escrow {
+type EscrowState = {
+    amount: Int,
+    funded: Bool,
+    released: Bool,
+    refunded: Bool
+}
+
+spec init {
+    doc: "Create an unfunded escrow for a strictly positive target amount."
+    input: target_amount: Int
+    output: EscrowState
+    require: target_amount > 0
+    constraint: output == EscrowState { amount: target_amount, funded: false, released: false, refunded: false }
+    ensure: output.amount > 0
+    ensure: !(output.released && output.refunded)
+    test "init 500" { input: 500 expect: EscrowState { amount: 500, funded: false, released: false, refunded: false } }
+}
+
+spec fund {
+    doc: "Mark escrow as funded once before any settlement."
+    input: s: EscrowState
+    output: EscrowState
+    require: s.amount > 0
+    require: !s.funded
+    require: !s.released
+    require: !s.refunded
+    constraint: output == EscrowState { amount: s.amount, funded: true, released: false, refunded: false }
+    ensure: output.funded
+    ensure: !(output.released && output.refunded)
+    test "fund" {
+        input: EscrowState { amount: 500, funded: false, released: false, refunded: false }
+        expect: EscrowState { amount: 500, funded: true, released: false, refunded: false }
+    }
+}
+
+spec release {
+    doc: "Release funded escrow to beneficiary; mutually exclusive with refund."
+    input: s: EscrowState
+    output: EscrowState
+    require: s.amount > 0
+    require: s.funded
+    require: !s.released
+    require: !s.refunded
+    constraint: output == EscrowState { amount: s.amount, funded: s.funded, released: true, refunded: false }
+    ensure: output.released
+    ensure: !(output.released && output.refunded)
+    test "release" {
+        input: EscrowState { amount: 500, funded: true, released: false, refunded: false }
+        expect: EscrowState { amount: 500, funded: true, released: true, refunded: false }
+    }
+}
+
+spec refund {
+    doc: "Refund funded escrow to depositor; mutually exclusive with release."
+    input: s: EscrowState
+    output: EscrowState
+    require: s.amount > 0
+    require: s.funded
+    require: !s.released
+    require: !s.refunded
+    constraint: output == EscrowState { amount: s.amount, funded: s.funded, released: false, refunded: true }
+    ensure: output.refunded
+    ensure: !(output.released && output.refunded)
+    test "refund" {
+        input: EscrowState { amount: 500, funded: true, released: false, refunded: false }
+        expect: EscrowState { amount: 500, funded: true, released: false, refunded: true }
+    }
+}
+
+spec is_settled {
+    doc: "True once the escrow has been released or refunded."
+    input: s: EscrowState
+    output: Bool
+    constraint: output == (s.released || s.refunded)
+    test "open" { input: EscrowState { amount: 500, funded: true, released: false, refunded: false } expect: false }
+    test "released" { input: EscrowState { amount: 500, funded: true, released: true, refunded: false } expect: true }
+    test "refunded" { input: EscrowState { amount: 500, funded: true, released: false, refunded: true } expect: true }
+}
+}

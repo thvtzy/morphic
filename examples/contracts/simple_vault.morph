@@ -1,0 +1,100 @@
+SimpleVault {
+type VaultState = {
+    balance: Int,
+    total_deposits: Int,
+    total_withdrawn: Int,
+    paused: Bool
+}
+
+spec invariant {
+    doc: "Vault accounting invariant: non-negative counters and balance conservation."
+    input: s: VaultState
+    output: Bool
+    constraint: output == (s.balance >= 0 && s.total_deposits >= 0 && s.total_withdrawn >= 0 && s.balance == s.total_deposits - s.total_withdrawn)
+    test "zero valid" { input: VaultState { balance: 0, total_deposits: 0, total_withdrawn: 0, paused: false } expect: true }
+    test "funded valid" { input: VaultState { balance: 70, total_deposits: 100, total_withdrawn: 30, paused: false } expect: true }
+    test "broken conservation" { input: VaultState { balance: 50, total_deposits: 100, total_withdrawn: 30, paused: false } expect: false }
+}
+
+spec init {
+    doc: "Initialize vault with an initial non-negative deposit."
+    input: initial_deposit: Int
+    output: VaultState
+    require: initial_deposit >= 0
+    constraint: output == VaultState { balance: initial_deposit, total_deposits: initial_deposit, total_withdrawn: 0, paused: false }
+    ensure: output.balance >= 0
+    ensure: output.balance == output.total_deposits - output.total_withdrawn
+    test "empty vault" { input: 0 expect: VaultState { balance: 0, total_deposits: 0, total_withdrawn: 0, paused: false } }
+    test "seeded vault" { input: 1000 expect: VaultState { balance: 1000, total_deposits: 1000, total_withdrawn: 0, paused: false } }
+}
+
+spec deposit {
+    doc: "Deposit positive amount into an unpaused vault, preserving balance conservation."
+    input: s: VaultState, amount: Int
+    output: VaultState
+    require: s.balance >= 0
+    require: s.total_deposits >= 0
+    require: s.total_withdrawn >= 0
+    require: s.balance == s.total_deposits - s.total_withdrawn
+    require: !s.paused
+    require: amount > 0
+    constraint: output == VaultState { balance: s.balance + amount, total_deposits: s.total_deposits + amount, total_withdrawn: s.total_withdrawn, paused: s.paused }
+    ensure: output.balance >= 0
+    ensure: output.balance == output.total_deposits - output.total_withdrawn
+    test "deposit 250" {
+        input: (VaultState { balance: 100, total_deposits: 100, total_withdrawn: 0, paused: false }, 250)
+        expect: VaultState { balance: 350, total_deposits: 350, total_withdrawn: 0, paused: false }
+    }
+}
+
+spec withdraw {
+    doc: "Withdraw positive amount within balance from an unpaused vault."
+    input: s: VaultState, amount: Int
+    output: VaultState
+    require: s.balance >= 0
+    require: s.total_deposits >= 0
+    require: s.total_withdrawn >= 0
+    require: s.balance == s.total_deposits - s.total_withdrawn
+    require: !s.paused
+    require: amount > 0
+    require: amount <= s.balance
+    constraint: output == VaultState { balance: s.balance - amount, total_deposits: s.total_deposits, total_withdrawn: s.total_withdrawn + amount, paused: s.paused }
+    ensure: output.balance >= 0
+    ensure: output.balance == output.total_deposits - output.total_withdrawn
+    test "withdraw 40" {
+        input: (VaultState { balance: 100, total_deposits: 100, total_withdrawn: 0, paused: false }, 40)
+        expect: VaultState { balance: 60, total_deposits: 100, total_withdrawn: 40, paused: false }
+    }
+    test "full drain" {
+        input: (VaultState { balance: 60, total_deposits: 100, total_withdrawn: 40, paused: false }, 60)
+        expect: VaultState { balance: 0, total_deposits: 100, total_withdrawn: 100, paused: false }
+    }
+}
+
+spec set_paused {
+    doc: "Pause or unpause the vault without altering balances."
+    input: s: VaultState, next_paused: Bool
+    output: VaultState
+    require: s.balance >= 0
+    require: s.total_deposits >= 0
+    require: s.total_withdrawn >= 0
+    require: s.balance == s.total_deposits - s.total_withdrawn
+    constraint: output == VaultState { balance: s.balance, total_deposits: s.total_deposits, total_withdrawn: s.total_withdrawn, paused: next_paused }
+    ensure: output.balance == output.total_deposits - output.total_withdrawn
+    test "pause" {
+        input: (VaultState { balance: 60, total_deposits: 100, total_withdrawn: 40, paused: false }, true)
+        expect: VaultState { balance: 60, total_deposits: 100, total_withdrawn: 40, paused: true }
+    }
+}
+
+spec available {
+    doc: "View available withdrawable balance (0 when paused)."
+    input: s: VaultState
+    output: Int
+    require: s.balance >= 0
+    constraint: s.paused == true || output == s.balance
+    constraint: s.paused != true || output == 0
+    test "active" { input: VaultState { balance: 60, total_deposits: 100, total_withdrawn: 40, paused: false } expect: 60 }
+    test "paused" { input: VaultState { balance: 60, total_deposits: 100, total_withdrawn: 40, paused: true } expect: 0 }
+}
+}

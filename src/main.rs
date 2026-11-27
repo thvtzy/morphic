@@ -127,6 +127,15 @@ enum Command {
         #[arg(long)]
         contract_from: Option<PathBuf>,
 
+        /// State Record type name for stateful Solidity contract
+        /// assembly (Phase 174, IKONIK_19_SCOPE §4.2, D5a):
+        /// requires --contract-from. Lowers `init(...) -> <State>`
+        /// to `constructor`, transitions `(s: <State>, ...) -> <State>`
+        /// to storage-mutating `public` wrappers over `_state`, and
+        /// queries `(s: <State>, ...) -> T` to `public view`.
+        #[arg(long)]
+        state: Option<String>,
+
         /// Package name for --package-from
         /// (default: the module file's stem)
         #[arg(long)]
@@ -319,6 +328,17 @@ fn main() -> anyhow::Result<()> {
     }
 
     match cli.command {
+        Command::Build {
+            state: Some(st),
+            contract_from: None,
+            ..
+        } => {
+            anyhow::bail!(
+                "--state `{st}` requires --contract-from <file.morph> \
+                 (stateful Solidity contract assembly, IKONIK_19_SCOPE §5)"
+            );
+        }
+
         Command::Build { package: true, input, out, package_from, bundles_from, contract_from, .. } => {
             // Phase 122: `morphic build --package` — assemble
             // the npm package (@thvtzy/morphic) from the
@@ -803,6 +823,7 @@ fn main() -> anyhow::Result<()> {
 
         Command::Build {
             contract_from: Some(module_path),
+            state,
             seed,
             out,
             input,
@@ -810,15 +831,10 @@ fn main() -> anyhow::Result<()> {
             bundles_from,
             ..
         } => {
-            // Phase 169: `morphic build --contract-from
-            // <file.morph>` — multi-spec checked Solidity
-            // contract + PCC bundle assembly (IKONIK_18_SCOPE
-            // §5.2, decision D5a): shares `admit_user_specs`,
-            // produces companion `bundleVersion: 1` PCC
-            // bundles, hashes each with SHA-256, and writes
-            // `<Module>.sol` carrying per-function NatSpec
-            // provenance beside `<entry>.bundle.json`. Any
-            // refusal writes nothing.
+            // Phase 169 / Phase 174: `morphic build --contract-from
+            // <file.morph> [--state <TypeName>]` — multi-spec checked
+            // Solidity contract (pure, pure-record, or stateful) +
+            // PCC bundle assembly (IKONIK_18_SCOPE §5.2; IKONIK_19_SCOPE §5).
             if package_from.is_some() {
                 anyhow::bail!(
                     "--contract-from does not combine with --package-from"
@@ -843,8 +859,12 @@ fn main() -> anyhow::Result<()> {
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "morphic-contract".to_string());
                 let seed = seed.unwrap_or(morphic::api::PLAYGROUND_DEFAULT_SEED);
-                let assembly = codegen::solidity::assemble_user_contract(&source, seed)
-                    .map_err(anyhow::Error::msg)?;
+                let assembly = codegen::solidity::assemble_user_contract_with_state(
+                    &source,
+                    seed,
+                    state.as_deref(),
+                )
+                .map_err(anyhow::Error::msg)?;
                 for (s, (_, _, sha)) in assembly.standings.iter().zip(assembly.bundles.iter()) {
                     println!(
                         "  {} {} — {} ({}): {} at {}/{} executed | sha256 {}…",
@@ -876,7 +896,7 @@ fn main() -> anyhow::Result<()> {
             }
             #[cfg(feature = "wasm-playground")]
             {
-                let _ = (module_path, seed, out);
+                let _ = (module_path, state, seed, out);
                 anyhow::bail!(
                     "contract assembly runs from a native build \
                      (assembly verbs are native-build acts in this tree)"
@@ -950,6 +970,15 @@ fn main() -> anyhow::Result<()> {
 
             // Phase 6: Codegen
             println!("  {} Generating {} code...", "→".dimmed(), target);
+            #[cfg(not(feature = "wasm-playground"))]
+            let code = if matches!(target.as_str(), "solidity" | "sol")
+                && !type_checked.spec.types.is_empty()
+            {
+                codegen::solidity::generate_solidity_with_types(&winner, &type_checked.spec.types)?
+            } else {
+                codegen::generate(&winner, &target)?
+            };
+            #[cfg(feature = "wasm-playground")]
             let code = codegen::generate(&winner, &target)?;
 
             // Phase 7: Output

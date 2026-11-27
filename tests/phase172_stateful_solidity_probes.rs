@@ -770,14 +770,21 @@ fn p172_solidity_emitter_current_record_refusals() {
         },
     );
 
+    // Type-less `codegen::generate(..., "solidity")` continues to refuse
+    // undeclared `Named` types by name (preserving 1.8 pins).
     let single_err = codegen::generate(&cand, "solidity")
-        .expect_err("1.8 solidity emitter refuses TypeRef::Named");
-    let assemble_err = solidity::assemble_user_contract(SIMPLE_VAULT_SRC, 42)
-        .expect_err("1.8 assemble_user_contract refuses Record module");
+        .expect_err("type-less solidity emitter refuses undeclared TypeRef::Named");
+
+    // Retired in place at Phase 174 (IKONIK_19_SCOPE §4): `assemble_user_contract`
+    // now supports pure-record modules (`struct VaultState` + `public pure`).
+    let assembled = solidity::assemble_user_contract(SIMPLE_VAULT_SRC, 42)
+        .expect("Phase 174 wired Record -> struct in assemble_user_contract");
+    assert!(assembled.contract_source.contains("struct VaultState {"));
 
     println!(
-        "P172|solidity-refusal|single=\"{}\" assemble=\"{}\"",
-        single_err, assemble_err
+        "P172|solidity-refusal|single=\"{}\" assemble=retired_at_174(bytes={})",
+        single_err,
+        assembled.contract_source.len()
     );
 }
 

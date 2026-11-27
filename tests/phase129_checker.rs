@@ -80,9 +80,14 @@ fn phase129_corpus_check_outcomes() {
     // (6 pure/view DeFi specs, IKONIK_18_SCOPE §5.2) joins the
     // repo deliberately as the 1.8 smart-contract exhibit;
     // CHECK_OK specs=6, no other row moved.
+    // Phase 174 amendment: examples/contracts/escrow.morph (5 specs)
+    // and examples/contracts/simple_vault.morph (6 specs) join as
+    // the 1.9 stateful smart-contract exhibits (IKONIK_19_SCOPE §5).
     const PINNED: &[(&str, &str)] = &[
         ("examples/binary_search.morph", "CHECK_OK specs=1"),
         ("examples/contracts/defi_math.morph", "CHECK_OK specs=6"),
+        ("examples/contracts/escrow.morph", "CHECK_OK specs=5"),
+        ("examples/contracts/simple_vault.morph", "CHECK_OK specs=6"),
         ("examples/functional_tokenizer.morph", "CHECK_OK specs=8"),
         ("examples/self_host/codegen.morph", "CHECK_OK specs=130"),
         ("examples/self_host/count_matching.morph", "CHECK_OK specs=1"),
