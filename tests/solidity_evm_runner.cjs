@@ -116,21 +116,52 @@ async function runContract(spec) {
   }
 
   const evm = await EVM.create();
+  const iface = new ethers.Interface(compiled.abi);
+  const ctorArgs = (spec.ctorArgs || []).map(parseArg);
+  const deployHex =
+    ctorArgs.length > 0
+      ? ethers.concat(['0x' + bytecodeHex, iface.encodeDeploy(ctorArgs)])
+      : '0x' + bytecodeHex;
+
   const deploy = await evm.runCall({
-    data: ethers.getBytes('0x' + bytecodeHex),
+    data: ethers.getBytes(deployHex),
     gasLimit: 30_000_000n,
   });
+
+  if (spec.expectDeployRevert) {
+    if (!deploy.execResult.exceptionError) {
+      throw new Error(
+        `${spec.file}: expected constructor revert, but deployment succeeded at ${deploy.createdAddress}`
+      );
+    }
+    const rev = decodeRevert(iface, deploy.execResult.returnValue);
+    if (spec.expectDeployRevert.expectReason !== undefined) {
+      if (rev.kind !== 'Error' || !rev.reason.includes(spec.expectDeployRevert.expectReason)) {
+        throw new Error(
+          `${spec.file}: constructor revert reason mismatch: got ${JSON.stringify(rev)}, expected reason containing ${JSON.stringify(spec.expectDeployRevert.expectReason)}`
+        );
+      }
+    }
+    if (spec.expectDeployRevert.expectPanic !== undefined) {
+      if (rev.kind !== 'Panic' || rev.code !== spec.expectDeployRevert.expectPanic) {
+        throw new Error(
+          `${spec.file}: constructor panic mismatch: got ${JSON.stringify(rev)}, expected Panic(${spec.expectDeployRevert.expectPanic})`
+        );
+      }
+    }
+    return { callCount: 0, revertCount: 1 };
+  }
+
   if (deploy.execResult.exceptionError || !deploy.createdAddress) {
+    const rev = decodeRevert(iface, deploy.execResult.returnValue);
     throw new Error(
-      `${spec.file}: deployment failed: ${deploy.execResult.exceptionError?.error || 'no createdAddress'}`
+      `${spec.file}: deployment failed: ${deploy.execResult.exceptionError?.error || 'no createdAddress'} (${JSON.stringify(rev)})`
     );
   }
 
   const addr = deploy.createdAddress;
-  const iface = new ethers.Interface(compiled.abi);
 
-  let callCount = 0;
-  for (const c of spec.calls || []) {
+  async function execCall(c) {
     const args = (c.args || []).map(parseArg);
     const calldata = iface.encodeFunctionData(c.fn, args);
     const res = await evm.runCall({
@@ -144,19 +175,19 @@ async function runContract(spec) {
         `${spec.file}::${c.fn}(${JSON.stringify(c.args)}) unexpectedly reverted: ${res.execResult.exceptionError.error} (${JSON.stringify(rev)})`
       );
     }
-    const decoded = iface.decodeFunctionResult(c.fn, res.execResult.returnValue);
-    const actual = normalizeResult(decoded[0]);
-    const expected = c.expect;
-    if (JSON.stringify(actual) !== JSON.stringify(expected)) {
-      throw new Error(
-        `${spec.file}::${c.fn}(${JSON.stringify(c.args)}) mismatch: actual=${JSON.stringify(actual)} expected=${JSON.stringify(expected)}`
-      );
+    if (c.expect !== undefined) {
+      const decoded = iface.decodeFunctionResult(c.fn, res.execResult.returnValue);
+      const actual = normalizeResult(decoded[0]);
+      const expected = c.expect;
+      if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+        throw new Error(
+          `${spec.file}::${c.fn}(${JSON.stringify(c.args)}) mismatch: actual=${JSON.stringify(actual)} expected=${JSON.stringify(expected)}`
+        );
+      }
     }
-    callCount += 1;
   }
 
-  let revertCount = 0;
-  for (const r of spec.reverts || []) {
+  async function execRevert(r) {
     const args = (r.args || []).map(parseArg);
     const calldata = iface.encodeFunctionData(r.fn, args);
     const res = await evm.runCall({
@@ -185,6 +216,32 @@ async function runContract(spec) {
         );
       }
     }
+  }
+
+  let callCount = 0;
+  let revertCount = 0;
+
+  // Ordered stateful steps (Phase 175, IKONIK_19_SCOPE §7): supports
+  // interleaved calls and reverting txs against the same live storage.
+  for (const step of spec.steps || []) {
+    if (step.kind === 'call') {
+      await execCall(step);
+      callCount += 1;
+    } else if (step.kind === 'revert') {
+      await execRevert(step);
+      revertCount += 1;
+    } else {
+      throw new Error(`${spec.file}: unknown step kind '${step.kind}' (expected 'call' or 'revert')`);
+    }
+  }
+
+  // Backward-compatible 1.8 plan fields (`calls` then `reverts`).
+  for (const c of spec.calls || []) {
+    await execCall(c);
+    callCount += 1;
+  }
+  for (const r of spec.reverts || []) {
+    await execRevert(r);
     revertCount += 1;
   }
 
