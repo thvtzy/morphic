@@ -19,7 +19,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::spec::ast::FunctionSpec;
+use crate::spec::ast::{FunctionSpec, Spec};
 use crate::synthesis::engine::{
     self, CandidateImplementation, Provenance, ScoreBreakdown, SynthesisConfig,
 };
@@ -255,8 +255,9 @@ pub fn verify_body(
         column: Some(e.column),
     })?;
     let checked = crate::spec::typeck::check(parsed).map_err(|e| err("typecheck", &e))?;
-    let functions = checked.spec.functions;
-    let spec = functions
+    let module = checked.spec;
+    let spec = module
+        .functions
         .iter()
         .find(|f| f.name == spec_name)
         .ok_or_else(|| StageError {
@@ -264,14 +265,19 @@ pub fn verify_body(
             message: format!(
                 "No spec named '{}' in this module (specs: {})",
                 spec_name,
-                functions.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", ")
+                module
+                    .functions
+                    .iter()
+                    .map(|f| f.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
             line: None,
             column: None,
         })?
         .clone();
 
-    let index = engine::SpecIndex::from_specs(&functions);
+    let index = engine::SpecIndex::from_module(&module);
     let (body, body_source_text) = match body_source {
         BodySource::Library(entry) => (
             crate::stdlib::shipped_body(entry).ok_or_else(|| StageError {
@@ -326,7 +332,7 @@ pub fn verify_body(
         verified: false,
         verification_status: None,
     };
-    let result = Verifier::with_specs(&functions).verify_one(&candidate, &spec);
+    let result = Verifier::with_module(&module).verify_one(&candidate, &spec);
     let run = eval::run_spec_tests_in(&body, &spec, &index);
     Ok(VerifyReport {
         spec_name: spec.name.clone(),
@@ -455,8 +461,8 @@ pub struct WinnerReport {
 /// crowns the same winner body. The native CLI never calls
 /// this — its runs stay entropy-seeded, as before.
 pub fn synthesize_seeded(source: &str, seed: u64) -> Result<SynthesisReport, StageError> {
-    let (functions, first) = parse_and_first(source)?;
-    Ok(synthesize_spec(&functions, &first, seed)?.0)
+    let (module, first) = parse_and_first(source)?;
+    Ok(synthesize_spec(&module, &first, seed)?.0)
 }
 
 /// `synthesize_seeded` for a NAMED spec of the module (the
@@ -469,8 +475,8 @@ pub fn synthesize_seeded_spec(
     spec_name: &str,
     seed: u64,
 ) -> Result<SynthesisReport, StageError> {
-    let (functions, spec) = parse_and_find(source, spec_name)?;
-    Ok(synthesize_spec(&functions, &spec, seed)?.0)
+    let (module, spec) = parse_and_find(source, spec_name)?;
+    Ok(synthesize_spec(&module, &spec, seed)?.0)
 }
 
 /// The seeded run WITH its crowned winner attached
@@ -487,17 +493,18 @@ pub fn synthesize_seeded_spec_winner(
     spec_name: &str,
     seed: u64,
 ) -> Result<(SynthesisReport, CandidateImplementation), StageError> {
-    let (functions, spec) = parse_and_find(source, spec_name)?;
-    synthesize_spec(&functions, &spec, seed)
+    let (module, spec) = parse_and_find(source, spec_name)?;
+    synthesize_spec(&module, &spec, seed)
 }
 
 /// Parse + typecheck `source` and resolve the named
 /// spec, the shared front half of the named-spec entry
-/// points.
+/// points. Retains the full checked `Spec` (including
+/// module `types`, IKONIK_19_SCOPE §3 D2a).
 fn parse_and_find(
     source: &str,
     spec_name: &str,
-) -> Result<(Vec<FunctionSpec>, FunctionSpec), StageError> {
+) -> Result<(Spec, FunctionSpec), StageError> {
     let err = |stage: &str, e: &dyn std::fmt::Display| StageError {
         stage: stage.into(),
         message: e.to_string(),
@@ -511,8 +518,9 @@ fn parse_and_find(
         column: Some(e.column),
     })?;
     let checked = crate::spec::typeck::check(parsed).map_err(|e| err("typecheck", &e))?;
-    let functions = checked.spec.functions;
-    let spec = functions
+    let module = checked.spec;
+    let spec = module
+        .functions
         .iter()
         .find(|f| f.name == spec_name)
         .ok_or_else(|| StageError {
@@ -520,47 +528,74 @@ fn parse_and_find(
             message: format!(
                 "No spec named '{}' in this module (specs: {})",
                 spec_name,
-                functions.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", ")
+                module
+                    .functions
+                    .iter()
+                    .map(|f| f.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
             line: None,
             column: None,
         })?
         .clone();
-    Ok((functions, spec))
+    Ok((module, spec))
 }
 
-/// The seeded run over an already-checked module given
-/// as ASTs — `synthesize_seeded_spec` without the text
-/// round-trip. Phase 150's bundle re-verification uses
-/// it: the consumer holds a bundle's spec as an AST and
-/// reconstructs the module it was crowned in, so the
-/// pipeline crown is re-run over ASTs, not re-serialized
-/// text.
+/// The seeded run over an already-checked module `Spec`
+/// (both `functions` and `types`, IKONIK_19_SCOPE §3 D2a):
+/// `synthesize_seeded_spec` without the text round-trip.
+/// Phase 173's PCC re-verification uses this so Record-carrying
+/// bundles keep their `TypeDef`s through synthesis and Z3.
+pub fn synthesize_seeded_module(
+    module: &Spec,
+    spec_name: &str,
+    seed: u64,
+) -> Result<SynthesisReport, StageError> {
+    let spec = module
+        .functions
+        .iter()
+        .find(|f| f.name == spec_name)
+        .ok_or_else(|| StageError {
+            stage: "synthesis".into(),
+            message: format!(
+                "No spec named '{}' in this module (specs: {})",
+                spec_name,
+                module
+                    .functions
+                    .iter()
+                    .map(|f| f.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            line: None,
+            column: None,
+        })?
+        .clone();
+    Ok(synthesize_spec(module, &spec, seed)?.0)
+}
+
+/// The seeded run over an already-checked slice of function
+/// specs (with no module `types`) — preserved for backward
+/// compatibility; delegates to [`synthesize_seeded_module`].
 pub fn synthesize_seeded_functions(
     functions: &[FunctionSpec],
     spec_name: &str,
     seed: u64,
 ) -> Result<SynthesisReport, StageError> {
-    let spec = functions
-        .iter()
-        .find(|f| f.name == spec_name)
-        .ok_or_else(|| StageError {
-            stage: "synthesis".into(),
-            message: format!(
-                "No spec named '{}' in this module (specs: {})",
-                spec_name,
-                functions.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", ")
-            ),
-            line: None,
-            column: None,
-        })?
-        .clone();
-    Ok(synthesize_spec(functions, &spec, seed)?.0)
+    let module = Spec {
+        name: "module".to_string(),
+        imports: Vec::new(),
+        functions: functions.to_vec(),
+        types: Vec::new(),
+        invariants: Vec::new(),
+    };
+    synthesize_seeded_module(&module, spec_name, seed)
 }
 
 fn parse_and_first(
     source: &str,
-) -> Result<(Vec<FunctionSpec>, FunctionSpec), StageError> {
+) -> Result<(Spec, FunctionSpec), StageError> {
     let err = |stage: &str, e: &dyn std::fmt::Display| StageError {
         stage: stage.into(),
         message: e.to_string(),
@@ -574,8 +609,9 @@ fn parse_and_first(
         column: Some(e.column),
     })?;
     let checked = crate::spec::typeck::check(parsed).map_err(|e| err("typecheck", &e))?;
-    let functions = checked.spec.functions;
-    let first = functions
+    let module = checked.spec;
+    let first = module
+        .functions
         .first()
         .ok_or_else(|| StageError {
             stage: "synthesis".into(),
@@ -584,15 +620,15 @@ fn parse_and_first(
             column: None,
         })?
         .clone();
-    Ok((functions, first))
+    Ok((module, first))
 }
 
 /// The shared pipeline run behind both seeded entry points:
 /// synthesize → verify → runner stage → select over `spec`,
-/// with the module (`functions`) in scope and the engine
-/// RNG seeded from `seed`.
+/// with the full module (`functions` + `types`) in scope
+/// and the engine RNG seeded from `seed`.
 fn synthesize_spec(
-    functions: &[FunctionSpec],
+    module: &Spec,
     spec: &FunctionSpec,
     seed: u64,
 ) -> Result<(SynthesisReport, CandidateImplementation), StageError> {
@@ -605,9 +641,9 @@ fn synthesize_spec(
     let spec = spec.clone();
 
     engine::seed_engine_rng(seed);
-    let mut engine = engine::SynthesisEngine::with_module(playground_config(), functions);
+    let mut engine = engine::SynthesisEngine::with_module_spec(playground_config(), module);
     let candidates = engine.run(&spec).map_err(|e| err("synthesis", &e))?;
-    let verified = Verifier::with_specs(functions)
+    let verified = Verifier::with_module(module)
         .verify_all(candidates, &spec)
         .map_err(|e| err("synthesis", &e))?;
     // The compiled-runner stage, or — in a build without the

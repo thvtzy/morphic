@@ -912,11 +912,15 @@ fn main() -> anyhow::Result<()> {
 
             // Phase 3: Synthesize
             println!("  {} Synthesizing implementations...", "→".dimmed());
-            let candidates = synthesis::engine::synthesize_with_module(&spec, opt_level, functions)?;
+            let candidates = synthesis::engine::synthesize_with_module_spec(
+                &spec,
+                opt_level,
+                &type_checked.spec,
+            )?;
 
             // Phase 4: Verify
             println!("  {} Verifying candidates...", "→".dimmed());
-            let verified = verify::verifier::Verifier::with_specs(functions)
+            let verified = verify::verifier::Verifier::with_module(&type_checked.spec)
                 .verify_all(candidates, &spec)?;
 
             if verified.is_empty() {

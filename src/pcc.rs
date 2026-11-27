@@ -91,7 +91,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::codegen::bindings::{BindingInput, CrownRoute};
-use crate::spec::ast::FunctionSpec;
+use crate::spec::ast::{FunctionSpec, Spec, TypeDef};
 use crate::synthesis::engine::IRNode;
 
 /// The bundle format's name, carried in every bundle.
@@ -150,6 +150,12 @@ pub struct Bundle {
     pub battery: BundleBattery,
     /// The spec, in the AST's own serialization.
     pub spec: FunctionSpec,
+    /// Module type declarations (`Record` / `Alias` / `Newtype`)
+    /// referenced by `spec`, when any (`IKONIK_19_SCOPE.md` §3, D3a).
+    /// Omitted from JSON when empty so type-free `bundleVersion: 1`
+    /// bundles stay byte-for-byte identical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub types: Vec<TypeDef>,
     /// The body, in the IR text serialization
     /// (`morphic-ir/1`).
     pub body: String,
@@ -197,21 +203,29 @@ struct Reproduction {
 fn reproduce(
     spec: &FunctionSpec,
     body: &IRNode,
+    types: &[TypeDef],
     tier: &str,
     route: CrownRoute,
 ) -> Result<Reproduction, String> {
     match (tier, route) {
         ("tier-1", CrownRoute::Pipeline) => {
-            let battery = pipeline_crown(spec, body)?;
+            let battery = pipeline_crown(spec, body, types)?;
             Ok(Reproduction { verdict: "Verified", battery })
         }
         ("tier-1", CrownRoute::Encoder) => {
-            crate::codegen::package::check_encoder_crown(spec, body)?;
-            Ok(Reproduction { verdict: "Verified", battery: executed_battery(spec, body) })
+            let _ = module_spec(spec, types)?;
+            crate::codegen::package::check_encoder_crown_with_types(spec, body, types)?;
+            Ok(Reproduction { verdict: "Verified", battery: executed_battery(spec, body, types) })
         }
         ("tier-2", _) => {
+            if !types.is_empty() || spec_uses_named_type(spec) {
+                let _ = module_spec(spec, types)?;
+            }
             crate::codegen::package::check_tier2_body(spec, body)?;
-            Ok(Reproduction { verdict: "ExecutedExact", battery: executed_battery(spec, body) })
+            Ok(Reproduction {
+                verdict: "ExecutedExact",
+                battery: executed_battery(spec, body, types),
+            })
         }
         _ => Err(format!(
             "{}: no crown route judges a claim of tier '{tier}' \
@@ -221,27 +235,68 @@ fn reproduce(
     }
 }
 
+/// Does `spec`'s signature reference any `TypeRef::Named`
+/// (user-defined `Record` / `Alias` / `Newtype`)? Used by the
+/// Tier-2 route so bundles carrying or dropping `TypeDef`s are
+/// still typechecked (catching tampered or missing `types` even
+/// in `--no-default-features` builds) while preserving Phase 163's
+/// sibling-call Tier-2 standing on scalar/list specs.
+#[cfg(not(feature = "wasm-playground"))]
+fn spec_uses_named_type(spec: &FunctionSpec) -> bool {
+    fn ty_has_named(ty: &crate::spec::ast::TypeRef) -> bool {
+        use crate::spec::ast::TypeRef;
+        match ty {
+            TypeRef::Named(_) => true,
+            TypeRef::List(t)
+            | TypeRef::Set(t)
+            | TypeRef::Option(t)
+            | TypeRef::Array(t, _)
+            | TypeRef::Ref(t)
+            | TypeRef::Stream(t) => ty_has_named(t),
+            TypeRef::Map(k, v) | TypeRef::Result(k, v) => ty_has_named(k) || ty_has_named(v),
+            TypeRef::Tuple(ts) => ts.iter().any(ty_has_named),
+            TypeRef::Function(args, ret) => args.iter().any(ty_has_named) || ty_has_named(ret),
+            _ => false,
+        }
+    }
+    spec.params.iter().any(|p| ty_has_named(&p.ty)) || ty_has_named(&spec.return_type)
+}
+
 /// The executed half, as the encoder and Tier-2 checks
 /// measure it: the shipped body judged on the spec's
 /// in-spec battery through the index-carrying route
 /// (Phase 135's judging route, over the prelude index).
 #[cfg(not(feature = "wasm-playground"))]
-fn executed_battery(spec: &FunctionSpec, body: &IRNode) -> BundleBattery {
-    let index =
-        crate::synthesis::engine::SpecIndex::from_specs(&crate::stdlib::prelude_specs());
+fn executed_battery(spec: &FunctionSpec, body: &IRNode, types: &[TypeDef]) -> BundleBattery {
+    let index = if types.is_empty() {
+        crate::synthesis::engine::SpecIndex::from_specs(&crate::stdlib::prelude_specs())
+    } else {
+        let module = Spec {
+            name: "bundle".to_string(),
+            imports: Vec::new(),
+            functions: crate::stdlib::prelude_specs(),
+            types: types.to_vec(),
+            invariants: Vec::new(),
+        };
+        crate::synthesis::engine::SpecIndex::from_module(&module)
+    };
     let run = crate::synthesis::eval::run_spec_tests_in(body, spec, &index);
     BundleBattery { total: spec.tests.len(), evaluable: run.evaluable, passed: run.passed }
 }
 
-/// The pipeline crown, re-run from (spec, body) alone:
+/// The pipeline crown, re-run from (spec, types, body) alone:
 /// the seeded pipeline (seed 42, the standing pin) over
 /// the module the spec was crowned in, judged by the
 /// assembly's own comparisons
 /// (`codegen::package::judge_pipeline_report`).
 #[cfg(not(feature = "wasm-playground"))]
-fn pipeline_crown(spec: &FunctionSpec, body: &IRNode) -> Result<BundleBattery, String> {
-    let functions = module_functions(spec)?;
-    let report = crate::api::synthesize_seeded_functions(&functions, &spec.name, 42)
+fn pipeline_crown(
+    spec: &FunctionSpec,
+    body: &IRNode,
+    types: &[TypeDef],
+) -> Result<BundleBattery, String> {
+    let module = module_spec(spec, types)?;
+    let report = crate::api::synthesize_seeded_module(&module, &spec.name, 42)
         .map_err(|e| format!("{}: the pipeline run failed: {e:?}", spec.name))?;
     if report.winner.body_debug != format!("{body:?}") {
         return Err(format!(
@@ -264,17 +319,24 @@ fn pipeline_crown(spec: &FunctionSpec, body: &IRNode) -> Result<BundleBattery, S
 /// spec substituted for its namesake — so a bundle's
 /// spec is judged as itself, never as the shipped
 /// namesake it may have been tampered away from; for
-/// any other spec, a one-spec module of its own (the
-/// prelude joins through the index merge, as it does
-/// for every module). The reconstruction is typechecked,
-/// exactly as the text route's module is.
+/// any other spec, a one-spec module carrying the
+/// bundle's `types` (the prelude joins through the index
+/// merge, as it does for every module). The reconstruction
+/// is typechecked, exactly as the text route's module is.
 #[cfg(not(feature = "wasm-playground"))]
-fn module_functions(spec: &FunctionSpec) -> Result<Vec<FunctionSpec>, String> {
+fn module_spec(spec: &FunctionSpec, types: &[TypeDef]) -> Result<Spec, String> {
     use crate::spec::{parser, typeck};
     for (_, source) in crate::stdlib::LIBRARY_MODULES {
         let module = parser::parse(source)
             .map_err(|e| format!("pcc: the embedded library parses: {e}"))?;
         if module.functions.iter().any(|f| f.name == spec.name) {
+            if !types.is_empty() {
+                return Err(format!(
+                    "types mismatch for shipped entry '{}': shipped stdlib entries \
+                     carry no user type declarations",
+                    spec.name
+                ));
+            }
             let mut module = module;
             for f in module.functions.iter_mut() {
                 if f.name == spec.name {
@@ -284,33 +346,42 @@ fn module_functions(spec: &FunctionSpec) -> Result<Vec<FunctionSpec>, String> {
             let checked = typeck::check(module).map_err(|e| {
                 format!("{}: the bundle's spec does not check in its module: {e}", spec.name)
             })?;
-            return Ok(checked.spec.functions);
+            return Ok(checked.spec);
         }
     }
-    let module = crate::spec::ast::Spec {
+    let module = Spec {
         name: "bundle".to_string(),
         imports: Vec::new(),
         functions: vec![spec.clone()],
-        types: Vec::new(),
+        types: types.to_vec(),
         invariants: Vec::new(),
     };
     let checked = typeck::check(module).map_err(|e| {
         format!("{}: the bundle's spec does not check: {e}", spec.name)
     })?;
-    Ok(checked.spec.functions)
+    Ok(checked.spec)
 }
 
 // ── Production (the checked route) ──────────────────────
 
-/// Produce one entry's bundle: the claim inside is
-/// MEASURED by re-running the crown (`reproduce`) before
-/// anything is written — a body the named route does not
-/// crown is refused here, by the route's own reason. The
-/// battery counts are the reproduction's, the body text
-/// is the IR serialization of the given body.
+/// Produce one entry's bundle (with no user `TypeDef`s):
+/// delegates to [`produce_bundle_with_types`].
 #[cfg(not(feature = "wasm-playground"))]
 pub fn produce_bundle(input: &BindingInput) -> Result<Bundle, String> {
-    let repro = reproduce(&input.spec, &input.body, &input.tier, input.crown_route)?;
+    produce_bundle_with_types(input, &[])
+}
+
+/// Produce one entry's bundle carrying optional module
+/// `types` (`IKONIK_19_SCOPE.md` §3, D3a): the claim inside
+/// is MEASURED by re-running the crown (`reproduce`) before
+/// anything is written — a body the named route does not
+/// crown is refused here, by the route's own reason.
+#[cfg(not(feature = "wasm-playground"))]
+pub fn produce_bundle_with_types(
+    input: &BindingInput,
+    types: &[TypeDef],
+) -> Result<Bundle, String> {
+    let repro = reproduce(&input.spec, &input.body, types, &input.tier, input.crown_route)?;
     Ok(Bundle {
         format: BUNDLE_FORMAT.to_string(),
         bundle_version: BUNDLE_VERSION,
@@ -321,6 +392,7 @@ pub fn produce_bundle(input: &BindingInput) -> Result<Bundle, String> {
         crown_route: route_name(input.crown_route).to_string(),
         battery: repro.battery,
         spec: input.spec.clone(),
+        types: types.to_vec(),
         body: crate::synthesis::irtext::write_ir(&input.body),
     })
 }
@@ -397,9 +469,12 @@ pub fn assemble_user_bundles(
         "--bundles-from",
         "bundle production",
     )?;
+    let parsed = crate::spec::parser::parse(source)
+        .map_err(|e| format!("--bundles-from: the module does not parse: {e}"))?;
+    let types = parsed.types;
     let mut files = Vec::new();
     for input in &inputs {
-        let bundle = produce_bundle(input).map_err(|e| {
+        let bundle = produce_bundle_with_types(input, &types).map_err(|e| {
             format!("bundle production refused — nothing is written: {e}")
         })?;
         files.push((format!("{}.bundle.json", bundle.entry), bundle_json(&bundle)));
@@ -510,6 +585,12 @@ fn verify_bundle(bundle: &Bundle) -> Result<String, String> {
                  is not the shipped spec — its claim is about a different contract"
             ));
         }
+        if !bundle.types.is_empty() {
+            return Err(format!(
+                "types mismatch for shipped entry '{entry}': shipped stdlib entries \
+                 carry no user type declarations"
+            ));
+        }
     }
     // The no-Z3 posture (PCC-2): a Tier-1 claim in a
     // build without the verifier is refused by name. It
@@ -523,7 +604,7 @@ fn verify_bundle(bundle: &Bundle) -> Result<String, String> {
              stands unexamined, not passed"
         ));
     }
-    let repro = reproduce(&bundle.spec, &body, &bundle.tier, route)?;
+    let repro = reproduce(&bundle.spec, &body, &bundle.types, &bundle.tier, route)?;
     if repro.verdict != bundle.verdict.as_str() {
         return Err(format!(
             "claimed verdict '{}' does not reproduce for '{entry}': the {} \

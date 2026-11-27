@@ -508,9 +508,32 @@ pub fn judge_pipeline_report(
 /// refusal message.
 #[cfg(not(feature = "wasm-playground"))]
 pub fn check_encoder_crown(spec: &FunctionSpec, shipped: &IRNode) -> Result<(), String> {
+    check_encoder_crown_with_types(spec, shipped, &[])
+}
+
+/// Encoder-crown check with optional module `TypeDef`s in scope
+/// (`IKONIK_19_SCOPE.md` §3, D3a). When `types` is empty this is
+/// identical to [`check_encoder_crown`].
+#[cfg(not(feature = "wasm-playground"))]
+pub fn check_encoder_crown_with_types(
+    spec: &FunctionSpec,
+    shipped: &IRNode,
+    types: &[crate::spec::ast::TypeDef],
+) -> Result<(), String> {
     let name = &spec.name;
     let specs = crate::stdlib::prelude_specs();
-    let verifier = crate::verify::verifier::Verifier::with_specs(&specs);
+    let verifier = if types.is_empty() {
+        crate::verify::verifier::Verifier::with_specs(&specs)
+    } else {
+        let module = crate::spec::ast::Spec {
+            name: "bundle".to_string(),
+            imports: Vec::new(),
+            functions: specs,
+            types: types.to_vec(),
+            invariants: Vec::new(),
+        };
+        crate::verify::verifier::Verifier::with_module(&module)
+    };
     let candidate = crate::synthesis::engine::CandidateImplementation {
         id: 0,
         body: shipped.clone(),

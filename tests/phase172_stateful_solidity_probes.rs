@@ -725,29 +725,22 @@ fn p172_pcc_and_irtext_record_boundary() {
         battery_silent: 0,
         crown_route: CrownRoute::Pipeline,
     };
-    if cfg!(feature = "z3-support") {
-        let pcc_err = pcc::produce_bundle(&input)
-            .expect_err("Tier-1 pcc::produce_bundle must fail today without TypeDefs");
-        assert!(
-            pcc_err.contains("undeclared type 'VaultState'"),
-            "unexpected pcc_err: {pcc_err}"
-        );
-        println!(
-            "P172|pcc-boundary|bundle_version={} irtext_roundtrip=ok irtext_bytes={} produce_bundle_err=\"{}\"",
-            pcc::BUNDLE_VERSION,
-            rendered.len(),
-            pcc_err
-        );
-    } else {
-        let b = pcc::produce_bundle(&input)
-            .expect("no-z3 Tier-2 skips typeck and evaluates RecordLit dynamically");
-        assert_eq!(b.tier, "tier-2");
-        println!(
-            "P172|pcc-boundary-noz3|bundle_version={} irtext_roundtrip=ok irtext_bytes={} tier2_skipped_typeck=true",
-            pcc::BUNDLE_VERSION,
-            rendered.len()
-        );
-    }
+    // (b) pcc::produce_bundle (passing empty types) refuses Record specs
+    // by name in BOTH Z3 and no-Z3 builds since Phase 173 (IKONIK_19_SCOPE §3),
+    // while `pcc::produce_bundle_with_types(&input, &checked.spec.types)`
+    // succeeds cleanly (covered in `tests/phase173_types_and_pcc.rs`).
+    let pcc_err = pcc::produce_bundle(&input)
+        .expect_err("type-less pcc::produce_bundle refuses Record spec by name");
+    assert!(
+        pcc_err.contains("undeclared type 'VaultState'"),
+        "unexpected pcc_err: {pcc_err}"
+    );
+    println!(
+        "P172|pcc-boundary|bundle_version={} irtext_roundtrip=ok irtext_bytes={} produce_bundle_err=\"{}\"",
+        pcc::BUNDLE_VERSION,
+        rendered.len(),
+        pcc_err
+    );
 }
 
 // ── 5. Current Solidity emitter refusals on Records ──────

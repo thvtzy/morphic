@@ -364,6 +364,7 @@ fn no_z3_build_refuses_tier1_bundles_by_name() {
         crown_route: "pipeline".to_string(),
         battery: pcc::BundleBattery { total: 6, evaluable: 6, passed: 6 },
         spec: input.spec.clone(),
+        types: Vec::new(),
         body: write_ir(&input.body),
     };
     let text = serde_json::to_string(&bundle).expect("the bundle serializes");
